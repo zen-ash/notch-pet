@@ -1,0 +1,7 @@
+# Built by app/build.sh
+*.app/
+*.icns
+*.iconset/
+
+.DS_Store
+__pycache__/

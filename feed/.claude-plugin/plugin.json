@@ -1,0 +1,5 @@
+{
+  "name": "notch-pet-feed",
+  "version": "0.1.0",
+  "description": "Writes Claude's current 5-hour and weekly usage to ~/.claude/notch-pet/usage.json after each turn, for the Notch Pet app to show."
+}
