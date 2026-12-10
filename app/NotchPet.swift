@@ -1,13 +1,17 @@
 // Notch Pet: a small cat that lives beside the MacBook notch and reacts to
 // what Claude Code is doing on this Mac.
 //
-// It reads two things, both local files, and writes neither:
+// It reads these local files, and writes none of the first three:
 //   ~/.claude/sessions/<pid>.json   each running session: busy, waiting, idle
 //   ~/.claude/notch-pet/usage.json   the 5-hour and weekly usage, written
 //                                    after each turn by the notch-pet-feed
 //                                    add-on (~/.claude/skills/notch-pet-feed)
 //   ~/.claude/scripts/usage-live.json   the same from a terminal status line,
 //                                       where that file exists; the newer wins
+//   ~/.claude/notch-pet/jobs/*.json   other commands, as the `notch` command
+//                                     reports them; a finished one is read
+//                                     once and its file removed
+// It keeps its own settings and the week's usage readings in its preferences.
 // It never touches the network.
 //
 // It also listens on a local socket (~/.claude/notch-pet/approve.sock) for
@@ -94,6 +98,23 @@ func parentPID(of pid: pid_t) -> pid_t? {
 /// command-line session was started from.
 func ownerApp(of session: ClaudeSession) -> NSRunningApplication? {
     var pid = session.id
+
+    for _ in 0..<16 {
+        if let app = NSRunningApplication(processIdentifier: pid),
+            app.activationPolicy == .regular
+        {
+            return app
+        }
+        guard let parent = parentPID(of: pid), parent > 1 else { break }
+        pid = parent
+    }
+
+    return nil
+}
+
+/// The app a process runs in, found the same way: for a shell, its terminal.
+func appOwning(_ process: pid_t) -> NSRunningApplication? {
+    var pid = process
 
     for _ in 0..<16 {
         if let app = NSRunningApplication(processIdentifier: pid),
@@ -212,6 +233,148 @@ func loadUsage(at path: String) -> Usage? {
 /// What the card calls each per-model weekly limit.
 let modelTitles = ["opus": "Opus", "sonnet": "Sonnet", "fable": "Fable"]
 
+// MARK: - Where the week is heading
+
+/// An estimate, from the pace so far: never a promise.
+struct Forecast: Equatable {
+    /// Share of the weekly limit used by the time it resets, at this pace.
+    let endPercent: Double
+    /// When the limit is reached, where that comes before the reset.
+    let runsOutAt: Date?
+
+    var line: String {
+        if let runsOutAt {
+            return "On pace to run out "
+                + runsOutAt.formatted(.dateTime.weekday(.abbreviated).hour())
+        }
+        return "On pace for about \(Int(endPercent.rounded()))% by reset"
+    }
+}
+
+struct UsageSample: Equatable {
+    let at: Date
+    let percent: Double
+}
+
+/// The pace is the week's average so far; once there is a reading from a day
+/// ago, it is the mean of that average and the last day's pace. Nothing is
+/// said in a window's first twelve hours, where a little use reads as a lot.
+func makeForecast(percent: Double, resetsAt: Date, samples: [UsageSample], now: Date) -> Forecast? {
+    let week: TimeInterval = 7 * 86400
+    let elapsed = now.timeIntervalSince(resetsAt.addingTimeInterval(-week))
+    let left = resetsAt.timeIntervalSince(now)
+    guard left > 0, elapsed >= 12 * 3600, percent >= 3, percent < 100 else { return nil }
+
+    var pace = percent / elapsed
+    let dayAgo = now.addingTimeInterval(-86400)
+
+    if let before = samples.last(where: { $0.at <= dayAgo }),
+        now.timeIntervalSince(before.at) <= 36 * 3600
+    {
+        let recent = max(0, percent - before.percent) / now.timeIntervalSince(before.at)
+        pace = (pace + recent) / 2
+    }
+
+    guard pace > 0 else { return nil }
+    let end = percent + pace * left
+    return Forecast(
+        endPercent: end,
+        runsOutAt: end >= 100 ? now.addingTimeInterval((100 - percent) / pace) : nil)
+}
+
+/// `NotchPet --check-forecast` prints these, to check the sums by hand.
+func checkForecast() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let day: TimeInterval = 86400
+    func show(_ what: String, _ percent: Double, daysIn: Double, dayAgo: Double?) {
+        let resetsAt = now.addingTimeInterval((7 - daysIn) * day)
+        let samples = dayAgo.map { [UsageSample(at: now.addingTimeInterval(-day), percent: $0)] } ?? []
+        let made = makeForecast(percent: percent, resetsAt: resetsAt, samples: samples, now: now)
+        let out = made?.runsOutAt.map { String(format: "%.2f days from now", $0.timeIntervalSince(now) / day) }
+        print(what, "->", made.map { String(format: "%.1f%%", $0.endPercent) } ?? "nothing", out ?? "")
+    }
+    show("40% after 2 days, no day-old reading", 40, daysIn: 2, dayAgo: nil)
+    show("40% after 2 days, 10% a day ago", 40, daysIn: 2, dayAgo: 10)
+    show("40% after 5 days, 38% a day ago", 40, daysIn: 5, dayAgo: 38)
+    show("2% after 3 hours", 2, daysIn: 0.125, dayAgo: nil)
+    show("20% after 6 hours", 20, daysIn: 0.25, dayAgo: nil)
+    show("100% after 4 days", 100, daysIn: 4, dayAgo: 80)
+}
+
+// MARK: - Other commands
+
+/// A command that is running now, as the `notch` command reported it.
+struct Job: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let startedAt: Double
+}
+
+/// A command that has ended, or a plain note: shown once.
+struct JobEnding {
+    let title: String
+    let seconds: Double?
+    let code: Int
+    let isNote: Bool
+    /// The shell it came from, for telling whether its terminal is in front.
+    let shell: pid_t?
+}
+
+/// Reads the jobs folder. A finished job's file is removed as it is read, and
+/// so is a running one whose process has gone without saying so.
+func loadJobs(now: Date) -> (running: [Job], ended: [JobEnding]) {
+    let manager = FileManager.default
+    let folder = manager.homeDirectoryForCurrentUser.appendingPathComponent(".claude/notch-pet/jobs")
+    guard
+        let files = try? manager.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
+    else { return ([], []) }
+
+    var running: [Job] = []
+    var ended: [JobEnding] = []
+
+    for file in files where file.pathExtension == "json" {
+        let facts = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        guard
+            (facts?.fileSize ?? .max) <= 8192,
+            let data = try? Data(contentsOf: file),
+            let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let status = record["status"] as? String
+        else { continue }
+
+        let title = String(((record["title"] as? String) ?? "a command").prefix(120))
+
+        if status == "running" {
+            let pid = (record["pid"] as? NSNumber)?.int32Value ?? 0
+            if pid > 1, kill(pid, 0) == 0 || errno == EPERM {
+                running.append(
+                    Job(
+                        id: file.lastPathComponent, title: title,
+                        startedAt: (record["started"] as? NSNumber)?.doubleValue
+                            ?? now.timeIntervalSince1970))
+            } else {
+                try? manager.removeItem(at: file)
+            }
+            continue
+        }
+
+        // Old news, from while the pet was not running, is dropped unsaid.
+        let age = now.timeIntervalSince(facts?.contentModificationDate ?? now)
+        if (status == "done" || status == "note") && age < 600 {
+            ended.append(
+                JobEnding(
+                    title: title,
+                    seconds: (record["seconds"] as? NSNumber)?.doubleValue,
+                    code: (record["code"] as? NSNumber)?.intValue ?? 0,
+                    isNote: status == "note",
+                    shell: (record["shell"] as? NSNumber)?.int32Value))
+        }
+        try? manager.removeItem(at: file)
+    }
+
+    return (running.sorted { $0.startedAt < $1.startedAt }, ended)
+}
+
 // MARK: - The pet
 
 enum Mood {
@@ -219,7 +382,7 @@ enum Mood {
 }
 
 struct Banner: Equatable {
-    enum Kind { case finished, needsYou, usage, reset }
+    enum Kind { case finished, needsYou, usage, reset, failed, note }
 
     let kind: Kind
     let title: String
@@ -385,6 +548,10 @@ final class PetModel: ObservableObject {
     @Published var chosen: Set<Int> = []
     private var answersSoFar: [String: String] = [:]
     @Published var usage: Usage?
+    /// Where the week is heading, once there is enough of it to tell.
+    @Published var forecast: Forecast?
+    /// Commands other than Claude that are running now.
+    @Published var jobs: [Job] = []
     @Published var notch = CGSize(width: 180, height: 32)
     @Published var name: String
     @Published var turns: Int
@@ -401,6 +568,9 @@ final class PetModel: ObservableObject {
     private var loveUntil = Date.distantPast
     private var quietSince = Date()
     private var hasLoaded = false
+    /// This week's usage readings, oldest first, for the forecast.
+    private var samples: [UsageSample] = []
+    private var samplesWindow: Double = 0
 
     init() {
         let saved = UserDefaults.standard
@@ -409,6 +579,12 @@ final class PetModel: ObservableObject {
         pets = saved.integer(forKey: "pets")
         isMuted = saved.bool(forKey: "isMuted")
         isOnRight = saved.object(forKey: "isOnRight") as? Bool ?? true
+
+        samplesWindow = saved.double(forKey: "usageSamplesWindow")
+        let flat = (saved.array(forKey: "usageSamples") as? [Double]) ?? []
+        samples = stride(from: 0, to: flat.count - 1, by: 2).map {
+            UsageSample(at: Date(timeIntervalSince1970: flat[$0]), percent: flat[$0 + 1])
+        }
     }
 
     var level: Int { 1 + Int(Double((turns + pets) / 3).squareRoot()) }
@@ -419,17 +595,20 @@ final class PetModel: ObservableObject {
     /// The longest-running turn, for the clock beside the cat.
     var longestTurn: TimeInterval? {
         let now = Date().timeIntervalSince1970
-        return sessions.compactMap { turnStart[$0.id] }.map { now - $0 }.max()
+        return (sessions.compactMap { turnStart[$0.id] } + jobs.map(\.startedAt))
+            .map { now - $0 }.max()
     }
     /// Past a minute the dots give way to a clock.
     var showsClock: Bool { mood == .working && (longestTurn ?? 0) >= 60 }
     var indicatorWidth: CGFloat { showsClock ? 24 : 14 }
     /// The pet's ear of the notch: the sprite, and the indicator while it shows.
     var earWidth: CGFloat { pixel * 11 + 10 + (showsIndicator ? indicatorWidth + 2 : 0) }
-    var cardRows: Int { max(1, min(4, sessions.count)) }
+    var cardRows: Int { max(1, min(4, sessions.count)) + min(3, jobs.count) }
     /// Weekly, and one row for each per-model weekly limit that has a reading.
     var usageRows: Int { 1 + min(2, usage?.models.count ?? 0) }
-    var cardHeight: CGFloat { 67 + CGFloat(cardRows) * 24 + CGFloat(usageRows) * 18 }
+    var cardHeight: CGFloat {
+        67 + CGFloat(cardRows) * 24 + CGFloat(usageRows) * 18 + (forecast == nil ? 0 : 18)
+    }
     var cardWidth: CGFloat { max(notch.width + 120, 340) }
     static let bannerHeight: CGFloat = 30
     static let approvalHeight: CGFloat = 96
@@ -513,6 +692,35 @@ final class PetModel: ObservableObject {
 
         if !isInFront && !isMuted {
             NSSound(named: kind == .needsYou ? "Ping" : "Glass")?.play()
+        }
+    }
+
+    // MARK: Other commands
+
+    /// What `notch` reported since the last look: a banner for each ending.
+    func refreshJobs(now: Date = Date()) {
+        let (running, ended) = loadJobs(now: now)
+        if running != jobs { jobs = running }
+
+        for ending in ended {
+            let hasFailed = ending.code != 0
+            let isInFront =
+                ending.shell.flatMap { appOwning($0) }?.processIdentifier
+                == NSWorkspace.shared.frontmostApplication?.processIdentifier
+
+            var detail = ending.seconds.map { clock($0) } ?? ""
+            if hasFailed { detail = (detail.isEmpty ? "" : detail + " · ") + "exit \(ending.code)" }
+
+            banner = Banner(
+                kind: ending.isNote ? .note : hasFailed ? .failed : .finished,
+                title: ending.isNote ? "Note" : hasFailed ? "Failed" : "Finished",
+                text: ending.title, detail: detail, session: nil,
+                until: now.addingTimeInterval(isInFront ? 3 : 7))
+
+            if !ending.isNote && !hasFailed { cheerUntil = now.addingTimeInterval(6) }
+            if !isInFront && !isMuted {
+                NSSound(named: ending.isNote ? "Tink" : hasFailed ? "Basso" : "Glass")?.play()
+            }
         }
     }
 
@@ -730,7 +938,7 @@ final class PetModel: ObservableObject {
         if let showing = banner, now > showing.until { banner = nil }
 
         let isWaiting = sessions.contains { $0.status == "waiting" }
-        let isBusy = sessions.contains { $0.status == "busy" }
+        let isBusy = sessions.contains { $0.status == "busy" } || !jobs.isEmpty
 
         if isWaiting || isBusy || now < cheerUntil || now < loveUntil {
             quietSince = now
@@ -761,6 +969,61 @@ final class PetModel: ObservableObject {
         let latest = loadUsage()
         if latest != usage { usage = latest }
         if let latest { alertOnUsage(latest, now: now) }
+        refreshForecast(latest, now: now)
+    }
+
+    /// Keeps this week's readings and works out where the week is heading.
+    private func refreshForecast(_ usage: Usage?, now: Date) {
+        // For checking the layout by eye: `NotchPet --show-card --show-forecast`.
+        if CommandLine.arguments.contains("--show-forecast") {
+            let sample = Forecast(endPercent: 131, runsOutAt: now.addingTimeInterval(2.4 * 86400))
+            if forecast != sample { forecast = sample }
+            return
+        }
+
+        guard
+            let usage, usage.isFresh, let week = usage.week,
+            let resetsAt = week.resetsAt, resetsAt > now
+        else {
+            if forecast != nil { forecast = nil }
+            return
+        }
+
+        let saved = UserDefaults.standard
+        let stamp = resetsAt.timeIntervalSince1970
+
+        if samplesWindow != stamp {
+            samplesWindow = stamp
+            samples = []
+            saved.set(stamp, forKey: "usageSamplesWindow")
+            saved.set(false, forKey: "forecastWarned")
+        }
+
+        // A reading every quarter of an hour, or sooner when the figure moves.
+        let last = samples.last
+        if last == nil
+            || (usage.fetchedAt > last!.at
+                && (usage.fetchedAt.timeIntervalSince(last!.at) >= 900
+                    || abs(week.percent - last!.percent) >= 1))
+        {
+            samples.append(UsageSample(at: usage.fetchedAt, percent: week.percent))
+            if samples.count > 800 { samples.removeFirst(samples.count - 800) }
+            saved.set(
+                samples.flatMap { [$0.at.timeIntervalSince1970, $0.percent] },
+                forKey: "usageSamples")
+        }
+
+        let next = makeForecast(
+            percent: week.percent, resetsAt: resetsAt, samples: samples, now: now)
+        if next != forecast { forecast = next }
+
+        // Said once a week, and only while the level alerts have nothing to say.
+        if let next, next.runsOutAt != nil, next.endPercent >= 110, week.percent < 75,
+            !saved.bool(forKey: "forecastWarned")
+        {
+            saved.set(true, forKey: "forecastWarned")
+            show(.usage, next.line, detail: "weekly limit", now: now)
+        }
     }
 
     func pet() {
@@ -1057,6 +1320,8 @@ struct BannerRow: View {
         case .finished: return ("checkmark.circle.fill", .green)
         case .usage: return ("gauge.with.dots.needle.67percent", .orange)
         case .reset: return ("arrow.clockwise.circle.fill", .green)
+        case .failed: return ("xmark.circle.fill", .red)
+        case .note: return ("bell.fill", claudeOrange)
         }
     }
 
@@ -1332,11 +1597,18 @@ struct Card: View {
                         name: session.name, status: label(of: session), dot: color(of: session)
                     ) { model.jump(to: session) }
                 }
+
+                ForEach(model.jobs.prefix(3)) { job in
+                    JobRow(
+                        title: job.title,
+                        status: "running · "
+                            + clock(Date().timeIntervalSince1970 - job.startedAt))
+                }
             }
 
             Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
 
-            UsageRows(usage: model.usage)
+            UsageRows(usage: model.usage, forecast: model.forecast)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
@@ -1346,7 +1618,9 @@ struct Card: View {
 
     private var summary: String {
         switch model.mood {
-        case .working: return "is watching Claude work"
+        case .working:
+            return model.sessions.contains { $0.status == "busy" }
+                ? "is watching Claude work" : "is watching your command run"
         case .waiting: return "says Claude needs you"
         case .happy: return "is glad that's done"
         case .love: return "is purring"
@@ -1438,14 +1712,52 @@ struct SessionRow: View {
     }
 }
 
+/// A command other than Claude: nothing to open, so no arrow.
+struct JobRow: View {
+    let title: String
+    let status: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "terminal.fill")
+                .font(.system(size: 8))
+                .foregroundStyle(claudeOrange)
+                .frame(width: 7)
+            Text(title)
+                .font(.system(size: 13, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 6)
+            Text(status)
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.6))
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .frame(height: 22)
+        .help(title)
+    }
+}
+
 /// The weekly limit, and each per-model weekly limit Claude reports.
 struct UsageRows: View {
     let usage: Usage?
+    let forecast: Forecast?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let usage {
                 row("Week", usage.week, usage: usage)
+                if let forecast {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chart.line.uptrend.xyaxis").font(.system(size: 9))
+                        Text(forecast.line).font(.system(size: 11)).lineLimit(1)
+                    }
+                    .foregroundStyle(forecast.runsOutAt == nil ? Color.white.opacity(0.6) : .orange)
+                    .frame(height: 14)
+                    .help("An estimate, from this week's average pace and the last 24 hours.")
+                }
                 ForEach(usage.models.prefix(2), id: \.kind) { one in
                     row(one.title, one.window, usage: usage)
                 }
@@ -1741,7 +2053,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ticks % 3 == 0 { model.frame += 1 }
         if ticks % 50 == 0 { model.refreshUsage() }
         if ticks % 5 == 0 { model.handBackWhatIsInFront() }
-        if ticks % 10 == 0 { model.refreshSessions() } else if ticks % 3 == 0 { model.settleMood() }
+        if ticks % 10 == 0 {
+            model.refreshJobs()
+            model.refreshSessions()
+        } else if ticks % 3 == 0 {
+            model.settleMood()
+        }
 
         // The window takes clicks only while the pointer is on the pet or on
         // what the notch has opened, so the menu bar under the rest keeps working.
@@ -1794,6 +2111,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.rename(to: field.stringValue)
         }
     }
+}
+
+if CommandLine.arguments.contains("--check-forecast") {
+    checkForecast()
+    exit(0)
 }
 
 let app = NSApplication.shared

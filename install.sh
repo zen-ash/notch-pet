@@ -4,13 +4,16 @@
 #   the app            /Applications/Notch Pet.app, started now and at login
 #   the relay scripts  ~/.claude/notch-pet/
 #   the usage feed     ~/.claude/skills/notch-pet-feed/
+#   two commands       notch and leftoff, linked into ~/.local/bin
 #
-# It does not touch your Claude settings. Answering questions and approving
-# permissions from the notch are switched on separately: see the end.
+# It does not touch your Claude settings or your shell's startup files.
+# Answering questions and approving permissions from the notch are switched on
+# separately: see the end.
 #
 # For trying the installer without touching the real places:
 #   APPS_DIR=/some/folder  where the app goes instead of /Applications
 #   NO_START=1             do not register or start the app
+#   BIN_DIR=/some/folder   where the two commands are linked instead of ~/.local/bin
 set -e
 cd "$(dirname "$0")"
 
@@ -20,6 +23,8 @@ LABEL="local.notch-pet"
 AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
 SUPPORT="$HOME/.claude/notch-pet"
 FEED="$HOME/.claude/skills/notch-pet-feed"
+LEFTOFF="$HOME/.claude/leftoff"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
   echo "Notch Pet needs a Mac with Apple Silicon." >&2
@@ -56,6 +61,25 @@ cp relay/approve-hook.py relay/ask-hook.py relay/switch.py "$SUPPORT/"
 mkdir -p "$FEED"
 ditto feed "$FEED"
 
+echo "Installing the notch and leftoff commands..."
+cp tools/notch tools/notch-auto.zsh "$SUPPORT/"
+chmod 755 "$SUPPORT/notch"
+mkdir -p "$LEFTOFF" && chmod 700 "$LEFTOFF"
+cp tools/leftoff "$LEFTOFF/leftoff"
+chmod 755 "$LEFTOFF/leftoff"
+
+# Link each command into BIN_DIR, unless something else already has the name.
+mkdir -p "$BIN_DIR"
+link_command() {
+  if [ -e "$BIN_DIR/$2" ] && [ ! -L "$BIN_DIR/$2" ]; then
+    echo "  $BIN_DIR/$2 is already there and is not a link: left alone. Run $1 instead."
+  else
+    ln -sf "$1" "$BIN_DIR/$2"
+  fi
+}
+link_command "$SUPPORT/notch" notch
+link_command "$LEFTOFF/leftoff" leftoff
+
 mkdir -p "$(dirname "$AGENT")"
 cat > "$AGENT" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -89,5 +113,22 @@ Claude sessions started afterwards:
   python3 ~/.claude/notch-pet/switch.py questions on   # answer Claude's questions from the notch
   python3 ~/.claude/notch-pet/switch.py approvals on   # Allow / Deny permission requests from the notch
 
+Two commands are ready in a terminal:
+
+  notch npm run build   # run any command; a banner drops from the notch when it ends
+  leftoff               # one page of where each of your Claude Code projects stands
+
+To have every command that runs for 30 seconds or more reported without typing
+notch first, add this line to ~/.zshrc yourself and open a new terminal:
+
+  source ~/.claude/notch-pet/notch-auto.zsh
+
 To remove everything: sh uninstall.sh
 NEXT
+
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) echo
+     echo "Note: $BIN_DIR is not on your PATH, so the two commands will not be found by name."
+     echo "Add it with:  echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.zshrc" ;;
+esac
