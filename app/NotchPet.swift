@@ -427,6 +427,63 @@ struct ChatGPTChat: Identifiable, Equatable {
 
 /// Follows the records of the chats used lately: each look reads only what a
 /// record has gained since the last one, for where its turns start and end.
+/// Who answers a ChatGPT chat's permission requests in its current turn, as
+/// the chat's own record gives it: "user" when ChatGPT asks the person, or
+/// "auto_review" when ChatGPT reviews them by itself. Nil when the record
+/// cannot be found or does not say.
+enum ChatGPTReviewer {
+    /// Where each chat's record is, once found.
+    private static var files: [String: String] = [:]
+
+    static func of(chat id: String) -> String? {
+        // An id is letters, digits and dashes: nothing that could be a path.
+        guard
+            id.count >= 8,
+            id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
+        else { return nil }
+
+        if let known = files[id], !FileManager.default.fileExists(atPath: known) { files[id] = nil }
+        if files[id] == nil { files[id] = find(id) }
+        guard let path = files[id], let file = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? file.close() }
+
+        // The turn's settings are one line near its start: the last such line
+        // in the record. Look back from the end, further each time.
+        let size = (try? file.seekToEnd()) ?? 0
+        let mark = Data("\"type\":\"turn_context\"".utf8)
+        var span: UInt64 = 1 << 20
+        while true {
+            let start = size > span ? size - span : 0
+            try? file.seek(toOffset: start)
+            let data = (try? file.readToEnd()) ?? Data()
+
+            if let found = data.range(of: mark, options: .backwards) {
+                let before = data[data.startIndex..<found.lowerBound].lastIndex(of: 0x0A)
+                // Without the line's start in hand, look further back.
+                if before != nil || start == 0 {
+                    let from = before.map { data.index(after: $0) } ?? data.startIndex
+                    let to = data[found.upperBound...].firstIndex(of: 0x0A) ?? data.endIndex
+                    let line = try? JSONSerialization.jsonObject(with: data[from..<to]) as? [String: Any]
+                    let settings = line?["payload"] as? [String: Any]
+                    return settings?["approvals_reviewer"] as? String
+                }
+            }
+            if start == 0 || span >= 64 << 20 { return nil }
+            span *= 4
+        }
+    }
+
+    private static func find(_ id: String) -> String? {
+        let root = codexHome() + "/sessions"
+        let ending = "-" + id + ".jsonl"
+        guard let all = FileManager.default.enumerator(atPath: root) else { return nil }
+        for case let name as String in all where name.hasSuffix(ending) {
+            return root + "/" + name
+        }
+        return nil
+    }
+}
+
 final class ChatGPTChatReader {
     private struct Track {
         var offset: UInt64 = 0
@@ -1362,6 +1419,16 @@ final class PetModel: ObservableObject {
         }
 
         let sessionId = request["session_id"] as? String
+
+        // ChatGPT's hook runs before ChatGPT has settled who decides. In a chat
+        // that reviews its requests by itself the person is not being asked,
+        // so there is nothing to show, and waiting here would only hold
+        // ChatGPT up.
+        if let sessionId, let reviewer = ChatGPTReviewer.of(chat: sessionId), reviewer != "user" {
+            answerChatGPT?(connection, "pass")
+            return
+        }
+
         let chat = chats.first {
             $0.id == sessionId || ($0.sessionId != nil && $0.sessionId == sessionId)
         }
@@ -3172,6 +3239,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.rename(to: field.stringValue)
         }
     }
+}
+
+// `NotchPet --check-chatgpt-reviewer <chat id>` prints who answers that chat's
+// permission requests, then exits.
+if let at = CommandLine.arguments.firstIndex(of: "--check-chatgpt-reviewer"),
+    CommandLine.arguments.indices.contains(at + 1)
+{
+    print(ChatGPTReviewer.of(chat: CommandLine.arguments[at + 1]) ?? "unknown")
+    exit(0)
 }
 
 if CommandLine.arguments.contains("--check-forecast") {

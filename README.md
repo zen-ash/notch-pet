@@ -80,7 +80,7 @@ How they behave:
 - While you are looking at ChatGPT, it asks you itself. The notch panel appears when you are in another app.
 - **Questions**: a question with up to four short choices opens in the notch, and a click answers it. The hook stops ChatGPT's question before its window shows it and tells ChatGPT what you chose. If you don't click within 110 seconds, ChatGPT asks in its own window.
 - **Permissions**: the same rules as for Claude. Allow is only offered when the whole request fits on screen, there is no "always allow", and anything that goes wrong leaves the decision to ChatGPT's own prompt.
-- If ChatGPT's automatic approval review is on, it decides most requests itself and never asks you, so there is nothing for the notch to show.
+- In a chat with ChatGPT's automatic approval review on, ChatGPT decides its requests by itself, so the notch stays out of the way and shows nothing. It asks you only in chats where ChatGPT would ask you.
 
 Before you turn this on, read `relay/chatgpt-approve-hook.py` and `relay/chatgpt-ask-hook.py`. They are short, and they are the code that passes your clicks to ChatGPT.
 
