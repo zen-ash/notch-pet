@@ -1,13 +1,18 @@
 // Notch Pet: a small cat that lives beside the MacBook notch and reacts to
 // what Claude Code is doing on this Mac.
 //
-// It reads these local files, and writes none of the first three:
+// It reads these local files, and writes none of the first five:
 //   ~/.claude/sessions/<pid>.json   each running session: busy, waiting, idle
 //   ~/.claude/notch-pet/usage.json   the 5-hour and weekly usage, written
 //                                    after each turn by the notch-pet-feed
 //                                    add-on (~/.claude/skills/notch-pet-feed)
 //   ~/.claude/scripts/usage-live.json   the same from a terminal status line,
 //                                       where that file exists; the newer wins
+//   ~/.codex/sessions/**/*.jsonl   where Codex (the ChatGPT app) has been
+//                                   used: its chats of the last twelve hours,
+//                                   for where their turns start and end, and
+//                                   the weekly usage it noted last
+//   ~/.codex/session_index.jsonl   the names of those chats
 //   ~/.claude/notch-pet/jobs/*.json   other commands, as the `notch` command
 //                                     reports them; a finished one is read
 //                                     once and its file removed
@@ -233,6 +238,442 @@ func loadUsage(at path: String) -> Usage? {
 /// What the card calls each per-model weekly limit.
 let modelTitles = ["opus": "Opus", "sonnet": "Sonnet", "fable": "Fable"]
 
+// MARK: - ChatGPT's usage
+
+/// ChatGPT's weekly limit, as Codex last noted it in its own session records.
+struct ChatGPTUsage: Equatable {
+    let window: Usage.Window
+    let readAt: Date
+}
+
+/// Codex writes its limits into a session's record after each reply. This
+/// reads the newest such note from the records touched most recently.
+final class ChatGPTUsageReader {
+    private var seen = ""
+    private var latest: ChatGPTUsage?
+
+    func read() -> ChatGPTUsage? {
+        let files = newestRecords()
+        // Nothing written since the last look: the answer has not changed.
+        let signature = files.map { "\($0.path):\($0.changed.timeIntervalSince1970)" }
+            .joined(separator: "|")
+        if signature == seen { return latest }
+        seen = signature
+        latest = files.compactMap { reading(in: $0.path) }.max { $0.readAt < $1.readAt }
+        return latest
+    }
+
+    /// The three records changed last, among the last eight days' folders.
+    private func newestRecords() -> [(path: String, changed: Date)] {
+        let manager = FileManager.default
+        let root = codexHome() + "/sessions"
+
+        func newest(in folder: String, _ count: Int) -> [String] {
+            ((try? manager.contentsOfDirectory(atPath: folder)) ?? [])
+                .filter { !$0.hasPrefix(".") }
+                .sorted(by: >).prefix(count).map { folder + "/" + $0 }
+        }
+
+        // sessions/<year>/<month>/<day>/rollout-*.jsonl, newest names first.
+        var days: [String] = []
+        for year in newest(in: root, 2) {
+            for month in newest(in: year, 12) {
+                days += newest(in: month, 31)
+                if days.count >= 8 { break }
+            }
+            if days.count >= 8 { break }
+        }
+
+        var files: [(path: String, changed: Date)] = []
+        for day in days.prefix(8) {
+            for name in (try? manager.contentsOfDirectory(atPath: day)) ?? []
+            where name.hasSuffix(".jsonl") {
+                let path = day + "/" + name
+                if let changed = (try? manager.attributesOfItem(atPath: path))?[.modificationDate]
+                    as? Date
+                {
+                    files.append((path, changed))
+                }
+            }
+        }
+        return Array(files.sorted { $0.changed > $1.changed }.prefix(3))
+    }
+
+    /// The last usage note in the final half megabyte of one record.
+    private func reading(in path: String) -> ChatGPTUsage? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+
+        let span: UInt64 = 512 * 1024
+        let size = (try? handle.seekToEnd()) ?? 0
+        try? handle.seek(toOffset: size > span ? size - span : 0)
+        guard let data = try? handle.readToEnd() else { return nil }
+
+        let mark = Data("\"rate_limits\"".utf8)
+        var end = data.endIndex
+        // Lines from the last backwards; most say nothing about limits.
+        while end > data.startIndex {
+            let start = data[data.startIndex..<end].lastIndex(of: 0x0A).map { $0 + 1 }
+                ?? data.startIndex
+            let line = data[start..<end]
+            if line.range(of: mark) != nil, let found = reading(from: line) { return found }
+            end = start > data.startIndex ? start - 1 : data.startIndex
+        }
+        return nil
+    }
+
+    private func reading(from line: Data) -> ChatGPTUsage? {
+        guard
+            let entry = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+            let stamp = entry["timestamp"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let limits = payload["rate_limits"] as? [String: Any]
+        else { return nil }
+
+        // Only ChatGPT's general limit, and only its weekly window.
+        if let id = limits["limit_id"] as? String, id != "codex" { return nil }
+        let week = ["primary", "secondary"].compactMap { limits[$0] as? [String: Any] }
+            .first { (($0["window_minutes"] as? NSNumber)?.intValue ?? 0) >= 10000 }
+        guard let week, let used = (week["used_percent"] as? NSNumber)?.doubleValue
+        else { return nil }
+
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let readAt = withFraction.date(from: stamp) ?? ISO8601DateFormatter().date(from: stamp)
+        else { return nil }
+
+        let resetsAt = (week["resets_at"] as? NSNumber).map {
+            Date(timeIntervalSince1970: $0.doubleValue)
+        }
+        return ChatGPTUsage(
+            window: Usage.Window(percent: min(100, max(0, used)), resetsAt: resetsAt),
+            readAt: readAt)
+    }
+}
+
+// MARK: - ChatGPT's chats
+
+/// Where Codex, the engine of the ChatGPT app, keeps its files.
+func codexHome() -> String {
+    if let set = ProcessInfo.processInfo.environment["CODEX_HOME"], !set.isEmpty { return set }
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path
+}
+
+let chatGPTBundle = "com.openai.codex"
+let chatGPTGreen = Color(red: 0.06, green: 0.64, blue: 0.5)
+
+/// A question ChatGPT put to the person with choices to pick from, as the
+/// chat's record notes it.
+struct ChatQuestion: Equatable {
+    /// ChatGPT's id for the asking, which the reply has to name.
+    let callId: String
+    /// The tool ChatGPT asked with: also named in the reply.
+    let tool: String
+    let questions: [Question]
+    /// Every question is one choice from a few short ones, readable here whole.
+    let fits: Bool
+    let askedAt: Double
+
+    /// ChatGPT's own shape for a question, or nil when it is not that shape.
+    static func read(tool: String, callId: String, fields: [String: Any]?, at: Double)
+        -> ChatQuestion?
+    {
+        guard let list = fields?["questions"] as? [[String: Any]], !list.isEmpty
+        else { return nil }
+
+        var questions: [Question] = []
+        var fits = list.count <= 4
+        for one in list {
+            let text = (one["title"] ?? one["question"] ?? one["prompt"]) as? String ?? ""
+            var choices: [Question.Option] = []
+            for option in (one["options"] as? [Any]) ?? [] {
+                if let label = option as? String {
+                    choices.append(.init(label: label, detail: ""))
+                } else if let fields = option as? [String: Any],
+                    let label = (fields["label"] ?? fields["title"]) as? String
+                {
+                    choices.append(
+                        .init(label: label, detail: (fields["description"] as? String) ?? ""))
+                }
+            }
+            // One that takes several choices is answered in ChatGPT itself.
+            let isMultiple = ["multiSelect", "multi_select", "multiple", "allow_multiple"]
+                .contains { (one[$0] as? Bool) == true }
+            let question = Question(text: text, options: choices, isMultiple: false)
+            if isMultiple || text.isEmpty || !question.fits { fits = false }
+            questions.append(question)
+        }
+        return ChatQuestion(callId: callId, tool: tool, questions: questions, fits: fits, askedAt: at)
+    }
+}
+
+/// One chat in the ChatGPT app, as its own record on this Mac tells it.
+struct ChatGPTChat: Identifiable, Equatable {
+    /// The chat's id, which is also what the app's link to it takes.
+    let id: String
+    /// The id Codex's hooks name the chat by, where it differs.
+    let sessionId: String?
+    let name: String
+    let isBusy: Bool
+    /// When the turn in progress began, in seconds since 1970.
+    let turnStartedAt: Double?
+    /// When the last turn that ran to its end did so.
+    let finishedAt: Double?
+    let lastTurnSeconds: Double?
+    let changedAt: Date
+    /// A question with choices that the chat is still waiting on.
+    var question: ChatQuestion? = nil
+}
+
+/// Follows the records of the chats used lately: each look reads only what a
+/// record has gained since the last one, for where its turns start and end.
+final class ChatGPTChatReader {
+    private struct Track {
+        var offset: UInt64 = 0
+        var changed = Date.distantPast
+        /// A chat of the person's own, not one a helper agent ran inside it.
+        var isOwn: Bool?
+        var sessionId: String?
+        var startedAt: Double?
+        var finishedAt: Double?
+        var lastTurnSeconds: Double?
+        var question: ChatQuestion?
+        /// A question asked whose outcome the record has not yet given.
+        var asking: ChatQuestion?
+    }
+
+    private var tracks: [String: Track] = [:]
+    private var names: [String: String] = [:]
+    private var namesChanged = Date.distantPast
+    private static let marks = [
+        "\"task_started\"", "\"task_complete\"", "\"turn_aborted\"", "\"request_user_input",
+        "\"role\":\"user\"", "\"function_call_output\"",
+    ].map { Data($0.utf8) }
+
+    /// Chats with a turn running, and those used in the last twelve hours:
+    /// the busy ones first, then the latest.
+    func read(now: Date) -> [ChatGPTChat] {
+        let manager = FileManager.default
+        let root = codexHome() + "/sessions"
+
+        func newest(in folder: String, _ count: Int) -> [String] {
+            ((try? manager.contentsOfDirectory(atPath: folder)) ?? [])
+                .filter { !$0.hasPrefix(".") }
+                .sorted(by: >).prefix(count).map { folder + "/" + $0 }
+        }
+
+        // sessions/<year>/<month>/<day>/rollout-*.jsonl: the last three days.
+        var days: [String] = []
+        for year in newest(in: root, 2) {
+            for month in newest(in: year, 12) {
+                days += newest(in: month, 31)
+                if days.count >= 3 { break }
+            }
+            if days.count >= 3 { break }
+        }
+
+        var seen: Set<String> = []
+        for day in days.prefix(3) {
+            for name in (try? manager.contentsOfDirectory(atPath: day)) ?? []
+            where name.hasSuffix(".jsonl") {
+                let path = day + "/" + name
+                guard
+                    let changed = (try? manager.attributesOfItem(atPath: path))?[.modificationDate]
+                        as? Date
+                else { continue }
+
+                var track = tracks[path] ?? Track()
+                let isWanted = track.startedAt != nil || now.timeIntervalSince(changed) < 12 * 3600
+                guard isWanted else { continue }
+                seen.insert(path)
+
+                if track.isOwn == nil { readStart(of: path, into: &track) }
+                if track.isOwn == true && changed != track.changed {
+                    readNews(in: path, into: &track)
+                    track.changed = changed
+                }
+                tracks[path] = track
+            }
+        }
+        tracks = tracks.filter { seen.contains($0.key) }
+        readNames()
+
+        // A turn left open by an app that has gone is not running.
+        let isAppRunning =
+            !NSRunningApplication.runningApplications(withBundleIdentifier: chatGPTBundle).isEmpty
+
+        let chats: [ChatGPTChat] = tracks.compactMap { path, track in
+            guard track.isOwn == true else { return nil }
+            // rollout-<date>T<time>-<the chat's id>.jsonl
+            let file = (path as NSString).lastPathComponent.dropLast(".jsonl".count)
+            guard file.count > 36 else { return nil }
+            let id = String(file.suffix(36))
+
+            let quiet = now.timeIntervalSince(track.changed)
+            let isBusy = track.startedAt != nil && quiet < (isAppRunning ? 2 * 3600 : 300)
+            // A question nobody answered in two hours is no longer waiting.
+            let question = track.question.flatMap {
+                now.timeIntervalSince1970 - $0.askedAt < 2 * 3600 ? $0 : nil
+            }
+            return ChatGPTChat(
+                id: id, sessionId: track.sessionId, name: names[id] ?? "ChatGPT chat",
+                isBusy: isBusy, turnStartedAt: isBusy ? track.startedAt : nil,
+                finishedAt: track.finishedAt, lastTurnSeconds: track.lastTurnSeconds,
+                changedAt: track.changed, question: question)
+        }
+        return chats.sorted {
+            $0.isBusy != $1.isBusy ? $0.isBusy : $0.changedAt > $1.changedAt
+        }
+    }
+
+    /// The record's first line says who started the chat.
+    private func readStart(of path: String, into track: inout Track) {
+        track.isOwn = false
+        guard let handle = FileHandle(forReadingAtPath: path) else { return }
+        defer { try? handle.close() }
+        guard
+            let data = try? handle.read(upToCount: 1_000_000),
+            let end = data.firstIndex(of: 0x0A),
+            let entry = try? JSONSerialization.jsonObject(with: data[..<end]) as? [String: Any],
+            entry["type"] as? String == "session_meta",
+            let meta = entry["payload"] as? [String: Any]
+        else { return }
+
+        // A helper agent's record names its parent where a chat's names the app.
+        track.isOwn = meta["source"] is String
+        track.sessionId = meta["session_id"] as? String
+    }
+
+    /// Reads what the record has gained, for the turns that began or ended.
+    private func readNews(in path: String, into track: inout Track) {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return }
+        defer { try? handle.close() }
+
+        let size = (try? handle.seekToEnd()) ?? 0
+        var from = track.offset
+        var isMidLine = false
+        // A first look, or a record rewritten shorter: its last two megabytes.
+        if from == 0 || from > size {
+            let span: UInt64 = 2 * 1024 * 1024
+            from = size > span ? size - span : 0
+            isMidLine = from > 0
+        }
+        try? handle.seek(toOffset: from)
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return }
+
+        var start = data.startIndex
+        if isMidLine {
+            guard let first = data.firstIndex(of: 0x0A) else { return }
+            start = first + 1
+        }
+
+        while start < data.endIndex {
+            // A line still being written waits for the next look.
+            guard let end = data[start...].firstIndex(of: 0x0A) else { break }
+            let line = data[start..<end]
+            if Self.marks.contains(where: { line.range(of: $0) != nil }) {
+                note(line, into: &track)
+            }
+            start = end + 1
+        }
+        track.offset = from + UInt64(start - data.startIndex)
+    }
+
+    private func note(_ line: Data, into track: inout Track) {
+        guard
+            let entry = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+            let event = entry["payload"] as? [String: Any]
+        else { return }
+
+        // What ChatGPT said and did: a question with choices starts a wait,
+        // and the person's next message, whatever it says, ends it.
+        if entry["type"] as? String == "response_item" {
+            let kind = event["type"] as? String
+            if kind == "function_call",
+                let tool = event["name"] as? String, tool.hasPrefix("request_user_input"),
+                let call = event["call_id"] as? String
+            {
+                let fields = (event["arguments"] as? String)?.data(using: .utf8).flatMap {
+                    try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+                }
+                track.asking = ChatQuestion.read(
+                    tool: tool, callId: call, fields: fields, at: Date().timeIntervalSince1970)
+                // One that holds the turn until answered is waiting from now.
+                if !tool.hasSuffix("_async") { track.question = track.asking }
+            } else if kind == "function_call_output", let asking = track.asking,
+                event["call_id"] as? String == asking.callId
+            {
+                track.asking = nil
+                if asking.tool.hasSuffix("_async") {
+                    // Taken up by ChatGPT's window, it waits there for a click.
+                    // Any other outcome (answered from the notch, refused) is no wait.
+                    let output = (event["output"] as? String) ?? ""
+                    track.question = output.contains("\"accepted\":true") ? asking : nil
+                } else {
+                    track.question = nil
+                }
+            } else if kind == "message", event["role"] as? String == "user" {
+                track.question = nil
+                track.asking = nil
+            }
+            return
+        }
+        guard entry["type"] as? String == "event_msg" else { return }
+
+        func number(_ key: String) -> Double? { (event[key] as? NSNumber)?.doubleValue }
+
+        switch event["type"] as? String {
+        case "task_started":
+            track.startedAt = number("started_at") ?? Date().timeIntervalSince1970
+        case "task_complete":
+            track.startedAt = nil
+            track.finishedAt = number("completed_at") ?? Date().timeIntervalSince1970
+            track.lastTurnSeconds = number("duration_ms").map { $0 / 1000 }
+        case "turn_aborted":
+            // Stopped by hand: over, and not news.
+            track.startedAt = nil
+            track.question = nil
+            track.asking = nil
+        default:
+            break
+        }
+    }
+
+    /// The names the app gave its chats: the last line for an id is current.
+    private func readNames() {
+        let path = codexHome() + "/session_index.jsonl"
+        guard
+            let changed = (try? FileManager.default.attributesOfItem(atPath: path))?[
+                .modificationDate] as? Date,
+            changed != namesChanged,
+            let data = FileManager.default.contents(atPath: path)
+        else { return }
+        namesChanged = changed
+
+        var latest: [String: String] = [:]
+        for line in data.split(separator: 0x0A) {
+            guard
+                let entry = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                let id = entry["id"] as? String,
+                let name = entry["thread_name"] as? String, !name.isEmpty
+            else { continue }
+            latest[id] = name
+        }
+        names = latest
+    }
+}
+
+/// Opens one chat in the ChatGPT app, or just the app where the chat is unknown.
+func openChat(_ id: String?) {
+    if let id, id.range(of: "^[0-9A-Fa-f-]{36}$", options: .regularExpression) != nil,
+        let link = URL(string: "codex://threads/\(id)")
+    {
+        NSWorkspace.shared.open(link)
+        return
+    }
+    NSRunningApplication.runningApplications(withBundleIdentifier: chatGPTBundle).first?.activate()
+}
+
 // MARK: - Where the week is heading
 
 /// An estimate, from the pace so far: never a promise.
@@ -391,6 +832,8 @@ struct Banner: Equatable {
     /// The session a click opens, for news about one.
     let session: ClaudeSession?
     let until: Date
+    /// The ChatGPT chat a click opens, for news about one.
+    var chat: ChatGPTChat? = nil
 }
 
 /// One of Claude's questions, with the choices it offers.
@@ -491,11 +934,29 @@ struct Approval: Identifiable, Equatable {
     var isHeld = false
     /// The session has been seen waiting on this request.
     var sawWaiting = false
+    /// A request from ChatGPT, which has its own relay and its own answers.
+    var isChatGPT = false
+    /// The ChatGPT chat that asked, where it is one this app follows.
+    var chatId: String? = nil
+    /// The app ChatGPT's request came from: its own, or a terminal.
+    var ownerPID: pid_t? = nil
 
     var isQuestion: Bool { !questions.isEmpty }
 
     /// Allow is offered only for a request that can be read here in full.
     var isShownInFull: Bool { summary.count <= 150 && !summary.contains("\n") }
+}
+
+/// One asking of ChatGPT's that the notch is showing with its choices.
+struct ChatAsk: Identifiable, Equatable {
+    /// The connection the answer goes back on.
+    let id: Int32
+    /// The chat's name, and its id where it is one this app follows.
+    let chatName: String
+    let chatId: String?
+    let asked: ChatQuestion
+    /// The app the question came from: ChatGPT's own, or a terminal.
+    let ownerPID: pid_t?
 }
 
 func summarize(tool: String, input: Any?) -> String {
@@ -548,6 +1009,24 @@ final class PetModel: ObservableObject {
     @Published var chosen: Set<Int> = []
     private var answersSoFar: [String: String] = [:]
     @Published var usage: Usage?
+    /// ChatGPT's weekly limit, where Codex has been used on this Mac.
+    @Published var chatGPT: ChatGPTUsage?
+    private let chatGPTReader = ChatGPTUsageReader()
+    /// ChatGPT's chats with a turn running or used lately, busy ones first.
+    @Published var chats: [ChatGPTChat] = []
+    private let chatReader = ChatGPTChatReader()
+    /// When each chat's last finished turn ended: a later one is news.
+    private var chatFinished: [String: Double] = [:]
+    private var hasLoadedChats = false
+    /// ChatGPT's permission requests, kept apart from Claude's.
+    @Published var chatApprovals: [Approval] = []
+    /// ChatGPT's questions waiting to be answered here, oldest first.
+    @Published var chatAsks: [ChatAsk] = []
+    /// Which of the front asking's questions is showing.
+    @Published var chatAskStep = 0
+    private var chatAskAnswers: [String] = []
+    /// The questions already announced, by ChatGPT's id for each.
+    private var chatAsked: Set<String> = []
     /// Where the week is heading, once there is enough of it to tell.
     @Published var forecast: Forecast?
     /// Commands other than Claude that are running now.
@@ -595,7 +1074,9 @@ final class PetModel: ObservableObject {
     /// The longest-running turn, for the clock beside the cat.
     var longestTurn: TimeInterval? {
         let now = Date().timeIntervalSince1970
-        return (sessions.compactMap { turnStart[$0.id] } + jobs.map(\.startedAt))
+        return
+            (sessions.compactMap { turnStart[$0.id] } + jobs.map(\.startedAt)
+            + chats.compactMap(\.turnStartedAt))
             .map { now - $0 }.max()
     }
     /// Past a minute the dots give way to a clock.
@@ -603,9 +1084,12 @@ final class PetModel: ObservableObject {
     var indicatorWidth: CGFloat { showsClock ? 24 : 14 }
     /// The pet's ear of the notch: the sprite, and the indicator while it shows.
     var earWidth: CGFloat { pixel * 11 + 10 + (showsIndicator ? indicatorWidth + 2 : 0) }
-    var cardRows: Int { max(1, min(4, sessions.count)) + min(3, jobs.count) }
-    /// Weekly, and one row for each per-model weekly limit that has a reading.
-    var usageRows: Int { 1 + min(2, usage?.models.count ?? 0) }
+    var cardRows: Int {
+        max(1, min(4, sessions.count) + min(3, chats.count)) + min(3, jobs.count)
+    }
+    /// Claude's week, one row for each per-model weekly limit that has a
+    /// reading, and ChatGPT's week where there is one.
+    var usageRows: Int { 1 + min(2, usage?.models.count ?? 0) + (chatGPT == nil ? 0 : 1) }
     var cardHeight: CGFloat {
         67 + CGFloat(cardRows) * 24 + CGFloat(usageRows) * 18 + (forecast == nil ? 0 : 18)
     }
@@ -613,16 +1097,27 @@ final class PetModel: ObservableObject {
     static let bannerHeight: CGFloat = 30
     static let approvalHeight: CGFloat = 96
     /// The request the notch is showing: the first one not kept out of sight.
-    var approval: Approval? { approvals.first { !$0.isHeld } }
+    var approval: Approval? { approvals.first { !$0.isHeld } ?? chatApprovals.first }
+    /// How many more requests wait behind the one showing.
+    var waitingBehind: Int {
+        max(0, approvals.filter { !$0.isHeld }.count + chatApprovals.count - 1)
+    }
     var showsBanner: Bool { banner != nil && !isExpanded && approval == nil }
     /// How far the notch has opened downwards, for whatever it is showing.
     var question: Question? {
         guard let approval, approval.questions.indices.contains(questionStep) else { return nil }
         return approval.questions[questionStep]
     }
+    /// ChatGPT's question on show: behind any permission request.
+    var chatAsk: ChatAsk? { approval == nil ? chatAsks.first : nil }
+    var chatAskQuestion: Question? {
+        guard let chatAsk, chatAsk.asked.questions.indices.contains(chatAskStep) else { return nil }
+        return chatAsk.asked.questions[chatAskStep]
+    }
     var drop: CGFloat {
         if let question { return question.height }
         if approval != nil { return Self.approvalHeight }
+        if let chatAskQuestion { return chatAskQuestion.height }
         if isExpanded { return cardHeight }
         return showsBanner ? Self.bannerHeight : 0
     }
@@ -630,6 +1125,10 @@ final class PetModel: ObservableObject {
     var answer: ((Int32, String) -> Void)?
     /// Sends the person's answers to Claude's questions back to the hook.
     var answerQuestions: ((Int32, [String: String]) -> Void)?
+    /// Sends the person's answer to ChatGPT's request back to its hook.
+    var answerChatGPT: ((Int32, String) -> Void)?
+    /// Sends the choices the person clicked back to ChatGPT's question hook.
+    var answerChatGPTQuestion: ((Int32, [String]) -> Void)?
 
     func turnLength(of session: ClaudeSession) -> TimeInterval? {
         turnStart[session.id].map { Date().timeIntervalSince1970 - $0 }
@@ -693,6 +1192,223 @@ final class PetModel: ObservableObject {
         if !isInFront && !isMuted {
             NSSound(named: kind == .needsYou ? "Ping" : "Glass")?.play()
         }
+    }
+
+    // MARK: ChatGPT's chats
+
+    var isChatGPTInFront: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == chatGPTBundle
+    }
+
+    /// What ChatGPT's records say since the last look: a banner for each turn
+    /// that ran to its end. One stopped by hand is not news.
+    func refreshChats(now: Date = Date()) {
+        let latest = chatReader.read(now: now)
+
+        for chat in latest {
+            guard let finished = chat.finishedAt, finished > (chatFinished[chat.id] ?? 0)
+            else { continue }
+            // What was already so when the app started is not news, nor is an
+            // ending this app only came across long afterwards.
+            guard hasLoadedChats, now.timeIntervalSince1970 - finished < 120 else { continue }
+
+            let isInFront = isChatGPTInFront
+            turns += 1
+            UserDefaults.standard.set(turns, forKey: "turns")
+            cheerUntil = now.addingTimeInterval(6)
+            banner = Banner(
+                kind: .finished, title: "ChatGPT finished", text: chat.name,
+                detail: chat.lastTurnSeconds.map { clock($0) } ?? "", session: nil,
+                until: now.addingTimeInterval(isInFront ? 3 : 6), chat: chat)
+            if !isInFront && !isMuted { NSSound(named: "Glass")?.play() }
+        }
+
+        chatFinished = Dictionary(
+            uniqueKeysWithValues: latest.compactMap { chat in
+                chat.finishedAt.map { (chat.id, $0) }
+            })
+
+        noteQuestions(in: latest, now: now)
+        hasLoadedChats = true
+
+        if latest != chats { chats = latest }
+    }
+
+    // MARK: ChatGPT's questions
+
+    /// A question waiting in ChatGPT's own window, as the chat's record shows
+    /// it: a banner says so, and a click on it opens the chat. Answering from
+    /// the notch needs the question hook, which hands the question over
+    /// before ChatGPT's window shows it.
+    private func noteQuestions(in latest: [ChatGPTChat], now: Date) {
+        let waiting = Set(latest.compactMap { $0.question?.callId })
+
+        for chat in latest {
+            guard let asked = chat.question, !chatAsked.contains(asked.callId) else { continue }
+            chatAsked.insert(asked.callId)
+            // One that was already waiting when the app started is not news.
+            guard hasLoadedChats, !isChatGPTInFront else { continue }
+
+            banner = Banner(
+                kind: .needsYou, title: "ChatGPT needs you", text: chat.name,
+                detail: "asked a question", session: nil,
+                until: now.addingTimeInterval(8), chat: chat)
+            if !isMuted { NSSound(named: "Ping")?.play() }
+        }
+        chatAsked = chatAsked.intersection(waiting)
+    }
+
+    private func resetChatAsk() {
+        chatAskStep = 0
+        chatAskAnswers = []
+    }
+
+    /// A question ChatGPT's hook relayed before ChatGPT's window showed it.
+    /// It is answered here only when all of it can be read here and the
+    /// person is somewhere else; otherwise ChatGPT's window asks as usual.
+    private func receiveChatGPTQuestion(_ connection: Int32, _ request: [String: Any], owner: pid_t?) {
+        let tool = (request["tool_name"] as? String) ?? ""
+        guard
+            let asked = ChatQuestion.read(
+                tool: tool, callId: "hook-\(connection)",
+                fields: request["tool_input"] as? [String: Any],
+                at: Date().timeIntervalSince1970),
+            asked.fits
+        else {
+            answerChatGPT?(connection, "pass")
+            return
+        }
+
+        let sessionId = request["session_id"] as? String
+        let chat = chats.first {
+            $0.id == sessionId || ($0.sessionId != nil && $0.sessionId == sessionId)
+        }
+        let folder = (request["cwd"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent }
+        if chatAsks.isEmpty { resetChatAsk() }
+        chatAsks.append(
+            ChatAsk(
+                id: connection, chatName: chat?.name ?? folder ?? "chat", chatId: chat?.id,
+                asked: asked, ownerPID: owner))
+        if !isMuted { NSSound(named: "Ping")?.play() }
+    }
+
+    /// A click on a choice: the answer to this question. After the last one
+    /// they all go back to ChatGPT's hook, which hands them to ChatGPT.
+    func pickChat(_ index: Int, in ask: ChatAsk) {
+        guard
+            ask.id == chatAsk?.id, let question = chatAskQuestion,
+            question.options.indices.contains(index)
+        else { return }
+
+        chatAskAnswers.append(question.options[index].label)
+        if chatAskStep + 1 < ask.asked.questions.count {
+            chatAskStep += 1
+            return
+        }
+
+        let answers = chatAskAnswers
+        chatAsks.removeAll { $0.id == ask.id }
+        resetChatAsk()
+        answerChatGPTQuestion?(ask.id, answers)
+    }
+
+    /// Open: the question goes back for ChatGPT's own window to ask.
+    func dismissChat(_ ask: ChatAsk) {
+        chatAsks.removeAll { $0.id == ask.id }
+        resetChatAsk()
+        answerChatGPT?(ask.id, "pass")
+        openChat(ask.chatId)
+    }
+
+    func showSampleChatGPTQuestion() {
+        let asked = ChatQuestion(
+            callId: "call_sample", tool: "request_user_input_async",
+            questions: [
+                Question(
+                    text: "Which color do you choose?",
+                    options: [.init(label: "🔴 Red", detail: ""), .init(label: "🔵 Blue", detail: "")],
+                    isMultiple: false)
+            ], fits: true, askedAt: Date().timeIntervalSince1970)
+        chatAsks = [
+            ChatAsk(id: -3, chatName: "Pick a colour", chatId: nil, asked: asked, ownerPID: nil)
+        ]
+    }
+
+    // MARK: ChatGPT's permission requests
+
+    /// True while the person is looking at the app the request came from,
+    /// where ChatGPT's own prompt is theirs to answer.
+    private func isSourceInFront(_ owner: pid_t?) -> Bool {
+        let front = NSWorkspace.shared.frontmostApplication
+        if let owner, front?.processIdentifier == owner { return true }
+        return front?.bundleIdentifier == chatGPTBundle
+    }
+
+    /// A request ChatGPT's hook relayed. ChatGPT's own prompt waits on the
+    /// hook, so with its app in front the request goes straight back to it.
+    func receiveChatGPT(_ connection: Int32, _ request: [String: Any]) {
+        let tool = (request["tool_name"] as? String) ?? "a tool"
+        let owner = (request["pid"] as? NSNumber).flatMap { appOwning($0.int32Value) }?
+            .processIdentifier
+
+        if isSourceInFront(owner) {
+            answerChatGPT?(connection, "pass")
+            return
+        }
+
+        if request["kind"] as? String == "question" {
+            receiveChatGPTQuestion(connection, request, owner: owner)
+            return
+        }
+
+        let sessionId = request["session_id"] as? String
+        let chat = chats.first {
+            $0.id == sessionId || ($0.sessionId != nil && $0.sessionId == sessionId)
+        }
+        let folder = (request["cwd"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent }
+        chatApprovals.append(
+            Approval(
+                id: connection, tool: tool,
+                summary: summarize(tool: tool, input: request["tool_input"]),
+                sessionName: "ChatGPT · " + (chat?.name ?? folder ?? "chat"),
+                session: nil, isChatGPT: true, chatId: chat?.id, ownerPID: owner))
+        if !isMuted { NSSound(named: "Ping")?.play() }
+    }
+
+    /// The person's click, and nothing else, answers ChatGPT's request.
+    func decideChatGPT(_ approval: Approval, _ decision: String) {
+        chatApprovals.removeAll { $0.id == approval.id }
+        answerChatGPT?(approval.id, decision)
+    }
+
+    /// The hook gave up waiting.
+    func withdrawChatGPT(_ connection: Int32) {
+        chatApprovals.removeAll { $0.id == connection }
+        if chatAsks.contains(where: { $0.id == connection }) {
+            if chatAsks.first?.id == connection { resetChatAsk() }
+            chatAsks.removeAll { $0.id == connection }
+        }
+    }
+
+    /// Back in the app that asked, its own prompt takes over.
+    func handBackChatGPT() {
+
+        for approval in chatApprovals where isSourceInFront(approval.ownerPID) {
+            decideChatGPT(approval, "pass")
+        }
+        for ask in chatAsks where isSourceInFront(ask.ownerPID) {
+            if chatAsks.first?.id == ask.id { resetChatAsk() }
+            chatAsks.removeAll { $0.id == ask.id }
+            answerChatGPT?(ask.id, "pass")
+        }
+    }
+
+    func showSampleChatGPTApproval() {
+        chatApprovals = [
+            Approval(
+                id: -2, tool: "Bash", summary: "npm install --save-dev vitest",
+                sessionName: "ChatGPT · shop-api", session: nil, isChatGPT: true)
+        ]
     }
 
     // MARK: Other commands
@@ -889,11 +1605,15 @@ final class PetModel: ObservableObject {
 
     /// A banner as a window passes 75% and 90%, and one when it starts over.
     private func alertOnUsage(_ usage: Usage, now: Date) {
-        let saved = UserDefaults.standard
-
         let windows: [(String, String, Usage.Window?)] =
-            [("fiveHour", "5-hour", usage.fiveHour), ("week", "Weekly", usage.week)]
+            [("fiveHour", "5-hour", usage.fiveHour), ("week", "Claude weekly", usage.week)]
             + usage.models.map { ($0.kind, "\($0.title) weekly", Optional($0.window)) }
+
+        alert(on: windows, isFresh: usage.isFresh, now: now)
+    }
+
+    private func alert(on windows: [(String, String, Usage.Window?)], isFresh: Bool, now: Date) {
+        let saved = UserDefaults.standard
 
         for (key, title, window) in windows {
             guard let window, let resetsAt = window.resetsAt else { continue }
@@ -917,7 +1637,7 @@ final class PetModel: ObservableObject {
 
             let level = window.percent >= 90 ? 90 : window.percent >= 75 ? 75 : 0
 
-            if usage.isFresh && level > said {
+            if isFresh && level > said {
                 saved.set(level, forKey: "alertLevel.\(key)")
                 show(
                     .usage, "\(title) usage at \(Int(window.percent.rounded()))%",
@@ -937,8 +1657,12 @@ final class PetModel: ObservableObject {
     func settleMood(now: Date = Date()) {
         if let showing = banner, now > showing.until { banner = nil }
 
-        let isWaiting = sessions.contains { $0.status == "waiting" }
-        let isBusy = sessions.contains { $0.status == "busy" } || !jobs.isEmpty
+        let isWaiting =
+            sessions.contains { $0.status == "waiting" } || !chatApprovals.isEmpty
+            || !chatAsks.isEmpty
+        let isBusy =
+            sessions.contains { $0.status == "busy" } || !jobs.isEmpty
+            || chats.contains { $0.isBusy }
 
         if isWaiting || isBusy || now < cheerUntil || now < loveUntil {
             quietSince = now
@@ -970,6 +1694,14 @@ final class PetModel: ObservableObject {
         if latest != usage { usage = latest }
         if let latest { alertOnUsage(latest, now: now) }
         refreshForecast(latest, now: now)
+    }
+
+    func refreshChatGPT(now: Date = Date()) {
+        let latest = chatGPTReader.read()
+        if latest != chatGPT { chatGPT = latest }
+        if let latest {
+            alert(on: [("chatgpt", "ChatGPT weekly", latest.window)], isFresh: true, now: now)
+        }
     }
 
     /// Keeps this week's readings and works out where the week is heading.
@@ -1043,6 +1775,16 @@ final class PetModel: ObservableObject {
     func jump(to session: ClaudeSession?) {
         banner = nil
         if let session { openSession(session) }
+    }
+
+    func jump(to chat: ChatGPTChat) {
+        banner = nil
+        openChat(chat.id)
+    }
+
+    /// A click on a banner opens what it is about.
+    func open(_ banner: Banner) {
+        if let chat = banner.chat { jump(to: chat) } else { jump(to: banner.session) }
     }
 
     func switchSide() {
@@ -1263,10 +2005,13 @@ struct NotchView: View {
                     .padding(.top, notch.height)
                     .transition(.opacity)
             } else if let approval = model.approval {
-                ApprovalPanel(
-                    model: model, approval: approval,
-                    waiting: model.approvals.filter { !$0.isHeld }.count - 1)
+                ApprovalPanel(model: model, approval: approval, waiting: model.waitingBehind)
                     .frame(width: model.cardWidth, height: PetModel.approvalHeight, alignment: .top)
+                    .padding(.top, notch.height)
+                    .transition(.opacity)
+            } else if let ask = model.chatAsk, let question = model.chatAskQuestion {
+                ChatQuestionPanel(model: model, ask: ask, question: question)
+                    .frame(width: model.cardWidth, height: question.height, alignment: .top)
                     .padding(.top, notch.height)
                     .transition(.opacity)
             } else if model.isExpanded {
@@ -1278,8 +2023,10 @@ struct NotchView: View {
                 BannerRow(banner: banner)
                     .frame(width: model.cardWidth, height: PetModel.bannerHeight)
                     .contentShape(Rectangle())
-                    .onTapGesture { model.jump(to: banner.session) }
-                    .help(banner.session == nil ? "" : "Open this session")
+                    .onTapGesture { model.open(banner) }
+                    .help(
+                        banner.chat != nil
+                            ? "Open this chat" : banner.session == nil ? "" : "Open this session")
                     .padding(.top, notch.height)
                     .transition(.opacity)
             }
@@ -1289,6 +2036,8 @@ struct NotchView: View {
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.showsBanner)
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.approval)
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.questionStep)
+        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.chatAsk)
+        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.chatAskStep)
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.showsIndicator)
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.showsClock)
         .animation(.spring(response: 0.32, dampingFraction: 0.82), value: model.isOnRight)
@@ -1383,13 +2132,18 @@ struct ApprovalPanel: View {
             HStack(spacing: 8) {
                 Spacer()
                 pill("Open", .white.opacity(0.14)) {
+                    if approval.isChatGPT {
+                        model.decideChatGPT(approval, "pass")
+                        openChat(approval.chatId)
+                        return
+                    }
                     let session = approval.session
                     model.decide(approval, "pass")
                     model.jump(to: session)
                 }
-                pill("Deny", .red.opacity(0.75)) { model.decide(approval, "deny") }
+                pill("Deny", .red.opacity(0.75)) { answer("deny") }
                 if approval.isShownInFull {
-                    pill("Allow", .green.opacity(0.7)) { model.decide(approval, "allow") }
+                    pill("Allow", .green.opacity(0.7)) { answer("allow") }
                 }
             }
         }
@@ -1397,6 +2151,15 @@ struct ApprovalPanel: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .environment(\.colorScheme, .dark)
+    }
+
+    /// The click goes back to whichever asked: Claude's hook or ChatGPT's.
+    private func answer(_ decision: String) {
+        if approval.isChatGPT {
+            model.decideChatGPT(approval, decision)
+        } else {
+            model.decide(approval, decision)
+        }
     }
 
     private func pill(_ title: String, _ color: Color, action: @escaping () -> Void) -> some View {
@@ -1503,6 +2266,81 @@ struct QuestionPanel: View {
     }
 }
 
+/// One of ChatGPT's questions, answered by clicking a choice. The answer goes
+/// to the chat as the reply ChatGPT's own window would send.
+struct ChatQuestionPanel: View {
+    @ObservedObject var model: PetModel
+    let ask: ChatAsk
+    let question: Question
+
+    var body: some View {
+        let count = ask.asked.questions.count
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.bubble.fill").foregroundStyle(chatGPTGreen)
+                Text("ChatGPT asks").font(.system(size: 12, weight: .semibold))
+                Text(ask.chatName)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if count > 1 {
+                    Text("\(model.chatAskStep + 1) of \(count)")
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            .frame(height: 16)
+
+            Text(question.text)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(question.textLines)
+                .frame(
+                    maxWidth: .infinity, minHeight: CGFloat(question.textLines) * 17,
+                    maxHeight: CGFloat(question.textLines) * 17, alignment: .topLeading
+                )
+                .padding(.top, 7)
+
+            VStack(spacing: 4) {
+                ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
+                    ChoiceRow(
+                        option: option, lines: question.detailLines(option),
+                        isMultiple: false, isChosen: false
+                    ) { model.pickChat(index, in: ask) }
+                }
+            }
+            .padding(.top, 7)
+
+            HStack(spacing: 8) {
+                Text("Open to type your own answer")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    model.dismissChat(ask)
+                } label: {
+                    Text("Open")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .frame(height: 20)
+                        .background(Capsule().fill(.white.opacity(0.14)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(height: 22)
+            .padding(.top, 8)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 /// One choice: its label in full, and what Claude said about it beneath.
 struct ChoiceRow: View {
     let option: Question.Option
@@ -1585,8 +2423,8 @@ struct Card: View {
             .help("Level \(model.level) · \(model.turns) turns together · petted \(model.pets) times")
 
             VStack(spacing: 2) {
-                if model.sessions.isEmpty {
-                    Text("No Claude Code sessions are running.")
+                if model.sessions.isEmpty && model.chats.isEmpty {
+                    Text("Nothing is running in Claude or ChatGPT.")
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.55))
                         .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
@@ -1596,6 +2434,13 @@ struct Card: View {
                     SessionRow(
                         name: session.name, status: label(of: session), dot: color(of: session)
                     ) { model.jump(to: session) }
+                }
+
+                ForEach(model.chats.prefix(3)) { chat in
+                    ChatRow(
+                        name: chat.name, status: label(of: chat), isBusy: chat.isBusy,
+                        isWaiting: chat.question != nil
+                    ) { model.jump(to: chat) }
                 }
 
                 ForEach(model.jobs.prefix(3)) { job in
@@ -1608,7 +2453,7 @@ struct Card: View {
 
             Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
 
-            UsageRows(usage: model.usage, forecast: model.forecast)
+            UsageRows(usage: model.usage, forecast: model.forecast, chatGPT: model.chatGPT)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
@@ -1619,9 +2464,14 @@ struct Card: View {
     private var summary: String {
         switch model.mood {
         case .working:
-            return model.sessions.contains { $0.status == "busy" }
-                ? "is watching Claude work" : "is watching your command run"
-        case .waiting: return "says Claude needs you"
+            let isClaude = model.sessions.contains { $0.status == "busy" }
+            let isChatGPT = model.chats.contains { $0.isBusy }
+            if isClaude && isChatGPT { return "is watching Claude and ChatGPT" }
+            if isClaude { return "is watching Claude work" }
+            return isChatGPT ? "is watching ChatGPT work" : "is watching your command run"
+        case .waiting:
+            return model.sessions.contains { $0.status == "waiting" }
+                ? "says Claude needs you" : "says ChatGPT needs you"
         case .happy: return "is glad that's done"
         case .love: return "is purring"
         case .sleepy: return "is asleep"
@@ -1636,6 +2486,17 @@ struct Card: View {
         case "waiting": return .yellow
         default: return .white.opacity(0.35)
         }
+    }
+
+    /// A chat at work says for how long; one at rest, how long ago it was used.
+    private func label(of chat: ChatGPTChat) -> String {
+        let now = Date()
+        if chat.question != nil { return "waiting for you" }
+        if chat.isBusy {
+            let length = chat.turnStartedAt.map { " · " + clock(now.timeIntervalSince1970 - $0) }
+            return "working" + (length ?? "")
+        }
+        return clock(max(0, now.timeIntervalSince(chat.changedAt)), isShort: true) + " ago"
     }
 
     /// An idle session says so with its grey dot alone.
@@ -1712,6 +2573,50 @@ struct SessionRow: View {
     }
 }
 
+/// One ChatGPT chat: a speech bubble where a Claude session has its dot.
+struct ChatRow: View {
+    let name: String
+    let status: String
+    let isBusy: Bool
+    var isWaiting = false
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "bubble.left.fill")
+                    .font(.system(size: 8))
+                    .foregroundStyle(
+                        isWaiting ? .yellow : isBusy ? chatGPTGreen : .white.opacity(0.35))
+                    .frame(width: 7)
+                Text(name).font(.system(size: 13)).lineLimit(1)
+                Spacer(minLength: 6)
+                Text(status)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .fixedSize()
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 9, weight: .heavy))
+                    .foregroundStyle(isHovered ? Color.black : Color.white)
+                    .frame(width: 18, height: 18)
+                    .background(Circle().fill(isHovered ? chatGPTGreen : .white.opacity(0.18)))
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 6).fill(.white.opacity(isHovered ? 0.1 : 0)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, -6)
+        .onHover { isHovered = $0 }
+        .help("Open this chat in ChatGPT")
+    }
+}
+
 /// A command other than Claude: nothing to open, so no arrow.
 struct JobRow: View {
     let title: String
@@ -1740,15 +2645,17 @@ struct JobRow: View {
     }
 }
 
-/// The weekly limit, and each per-model weekly limit Claude reports.
+/// Claude's weekly limit, each per-model weekly limit Claude reports, and
+/// ChatGPT's weekly limit.
 struct UsageRows: View {
     let usage: Usage?
     let forecast: Forecast?
+    let chatGPT: ChatGPTUsage?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let usage {
-                row("Week", usage.week, usage: usage)
+                row("Claude", usage.week, isFresh: usage.isFresh, readAt: usage.fetchedAt)
                 if let forecast {
                     HStack(spacing: 6) {
                         Image(systemName: "chart.line.uptrend.xyaxis").font(.system(size: 9))
@@ -1759,7 +2666,7 @@ struct UsageRows: View {
                     .help("An estimate, from this week's average pace and the last 24 hours.")
                 }
                 ForEach(usage.models.prefix(2), id: \.kind) { one in
-                    row(one.title, one.window, usage: usage)
+                    row(one.title, one.window, isFresh: usage.isFresh, readAt: usage.fetchedAt)
                 }
             } else {
                 Text("No usage reading yet. It arrives after Claude's next turn.")
@@ -1768,11 +2675,18 @@ struct UsageRows: View {
                     .lineLimit(1)
                     .frame(height: 14)
             }
+            if let chatGPT {
+                // What Codex noted last stands until ChatGPT is used again.
+                row("ChatGPT", chatGPT.window, isFresh: true, readAt: chatGPT.readAt)
+                    .help("ChatGPT's weekly limit, as Codex last noted it on this Mac.")
+            }
         }
     }
 
     @ViewBuilder
-    private func row(_ title: String, _ window: Usage.Window?, usage: Usage) -> some View {
+    private func row(_ title: String, _ window: Usage.Window?, isFresh: Bool, readAt: Date)
+        -> some View
+    {
         let now = Date()
         let hasRolledOver = (window?.resetsAt ?? .distantFuture) <= now
         let percent = hasRolledOver ? nil : window?.percent
@@ -1780,7 +2694,8 @@ struct UsageRows: View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 11, weight: .medium))
-                .frame(width: 40, alignment: .leading)
+                .lineLimit(1)
+                .frame(width: 50, alignment: .leading)
             GeometryReader { room in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.16))
@@ -1790,14 +2705,14 @@ struct UsageRows: View {
                 }
             }
             .frame(height: 5)
-            .opacity(usage.isFresh ? 1 : 0.45)
+            .opacity(isFresh ? 1 : 0.45)
             if let percent {
                 Text("\(Int(percent.rounded()))%")
                     .font(.system(size: 12, weight: .semibold))
                     .monospacedDigit()
                     .frame(width: 36, alignment: .trailing)
             }
-            Text(note(hasReading: percent != nil, window: window, usage: usage, hasRolledOver: hasRolledOver))
+            Text(note(hasReading: percent != nil, window: window, isFresh: isFresh, readAt: readAt, hasRolledOver: hasRolledOver))
                 .font(.system(size: 11))
                 .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.6))
@@ -1811,17 +2726,17 @@ struct UsageRows: View {
         percent >= 90 ? .red : percent >= 70 ? .orange : claudeOrange
     }
 
-    private func note(hasReading: Bool, window: Usage.Window?, usage: Usage, hasRolledOver: Bool)
-        -> String
-    {
-        let day = usage.fetchedAt.formatted(.dateTime.month(.abbreviated).day())
+    private func note(
+        hasReading: Bool, window: Usage.Window?, isFresh: Bool, readAt: Date, hasRolledOver: Bool
+    ) -> String {
+        let day = readAt.formatted(.dateTime.month(.abbreviated).day())
 
         guard hasReading else {
             // Claude reports a window only while it is counting one.
             return hasRolledOver ? "no reading since \(day)" : "not counting now"
         }
 
-        if !usage.isFresh { return "as of \(day)" }
+        if !isFresh { return "as of \(day)" }
 
         guard let resetsAt = window?.resetsAt else { return "" }
         return "resets in " + clock(resetsAt.timeIntervalSinceNow, isShort: true)
@@ -1954,9 +2869,128 @@ final class ApprovalServer {
     }
 }
 
+/// The socket ChatGPT's hook relays its permission requests on: one line of
+/// JSON in, one line out, and nothing sent back but the person's own click.
+/// Claude's requests have their own socket and their own server, above.
+final class ChatGPTRelayServer {
+    var onRequest: ((Int32, [String: Any]) -> Void)?
+    var onClosed: ((Int32) -> Void)?
+
+    private var listener: DispatchSourceRead?
+    private var readers: [Int32: DispatchSourceRead] = [:]
+    private var buffers: [Int32: Data] = [:]
+    private var delivered: Set<Int32> = []
+
+    func start() {
+        let folder = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".claude/notch-pet")
+        try? FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let path = folder.appendingPathComponent("chatgpt.sock").path
+        let name = Array(path.utf8)
+
+        var address = sockaddr_un()
+        guard name.count < MemoryLayout.size(ofValue: address.sun_path) else { return }
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: name) }
+
+        unlink(path)
+        let socket = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard socket >= 0 else { return }
+        let length = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(socket, $0, length) }
+        }
+        // Only this user's processes may connect.
+        guard bound == 0, chmod(path, 0o600) == 0, listen(socket, 8) == 0 else {
+            close(socket)
+            return
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: socket, queue: .main)
+        source.setEventHandler { [weak self] in self?.accept(from: socket) }
+        source.resume()
+        listener = source
+    }
+
+    private func accept(from socket: Int32) {
+        let connection = Darwin.accept(socket, nil, nil)
+        guard connection >= 0 else { return }
+        var on: Int32 = 1
+        setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: connection, queue: .main)
+        source.setEventHandler { [weak self] in self?.read(connection) }
+        source.setCancelHandler { close(connection) }
+        readers[connection] = source
+        buffers[connection] = Data()
+        source.resume()
+    }
+
+    private func read(_ connection: Int32) {
+        var chunk = [UInt8](repeating: 0, count: 16384)
+        let count = Darwin.read(connection, &chunk, chunk.count)
+
+        // The other end hung up: the hook timed out or was no longer needed.
+        guard count > 0 else {
+            let wasDelivered = delivered.contains(connection)
+            drop(connection)
+            if wasDelivered { onClosed?(connection) }
+            return
+        }
+
+        guard !delivered.contains(connection) else { return }
+        buffers[connection]?.append(contentsOf: chunk[0..<count])
+
+        guard let held = buffers[connection], held.count < 1_000_000 else {
+            drop(connection)
+            return
+        }
+        guard let end = held.firstIndex(of: 0x0A) else { return }
+
+        guard
+            let request = try? JSONSerialization.jsonObject(with: held[..<end]) as? [String: Any]
+        else {
+            drop(connection)
+            return
+        }
+
+        delivered.insert(connection)
+        onRequest?(connection, request)
+    }
+
+    /// Only the three words a click can mean are ever sent.
+    func reply(_ connection: Int32, _ decision: String) {
+        guard readers[connection] != nil, ["allow", "deny", "pass"].contains(decision)
+        else { return }
+        let line = Array("{\"decision\":\"\(decision)\"}\n".utf8)
+        _ = write(connection, line, line.count)
+        drop(connection)
+    }
+
+    /// The choices the person clicked, one for each question, in order.
+    func reply(_ connection: Int32, answers: [String]) {
+        guard readers[connection] != nil else { return }
+        let message: [String: Any] = ["decision": "answer", "answers": answers]
+        if let data = try? JSONSerialization.data(withJSONObject: message) {
+            let line = Array(data) + [0x0A]
+            _ = write(connection, line, line.count)
+        }
+        drop(connection)
+    }
+
+    private func drop(_ connection: Int32) {
+        readers.removeValue(forKey: connection)?.cancel()
+        buffers[connection] = nil
+        delivered.remove(connection)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = PetModel()
     private let approvals = ApprovalServer()
+    private let chatGPTRelay = ChatGPTRelayServer()
     private var panel: NotchPanel!
     private var timer: Timer?
     private var ticks = 0
@@ -1984,6 +3018,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         place()
         panel.orderFrontRegardless()
         model.refreshUsage()
+        model.refreshChatGPT()
+        model.refreshChats()
         model.refreshSessions()
 
         signal(SIGPIPE, SIG_IGN)
@@ -1999,9 +3035,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         approvals.onClosed = { [weak self] connection in self?.model.withdraw(connection) }
         approvals.start()
 
+        model.answerChatGPT = { [weak self] connection, decision in
+            self?.chatGPTRelay.reply(connection, decision)
+        }
+        model.answerChatGPTQuestion = { [weak self] connection, answers in
+            self?.chatGPTRelay.reply(connection, answers: answers)
+        }
+        chatGPTRelay.onRequest = { [weak self] connection, request in
+            self?.model.receiveChatGPT(connection, request)
+        }
+        chatGPTRelay.onClosed = { [weak self] connection in
+            self?.model.withdrawChatGPT(connection)
+        }
+        chatGPTRelay.start()
+
         // For checking the layout by eye: `NotchPet --show-banner`, `--show-card`.
         if CommandLine.arguments.contains("--show-banner") { model.showSampleBanner() }
         if CommandLine.arguments.contains("--show-question") { model.showSampleQuestion() }
+        if CommandLine.arguments.contains("--show-chatgpt-approval") {
+            model.showSampleChatGPTApproval()
+        }
+        if CommandLine.arguments.contains("--show-chatgpt-question") {
+            model.showSampleChatGPTQuestion()
+        }
         if CommandLine.arguments.contains("--show-question-2") {
             model.showSampleQuestion()
             model.questionStep = 1
@@ -2037,7 +3093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Room for the card at its tallest: the window never changes size.
         let width = model.cardWidth + 40
         Question.panelWidth = model.cardWidth
-        let height = model.notch.height + 390
+        let height = model.notch.height + 440
         panel.setFrame(
             NSRect(
                 x: screen.frame.midX - width / 2,
@@ -2052,7 +3108,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if ticks % 3 == 0 { model.frame += 1 }
         if ticks % 50 == 0 { model.refreshUsage() }
-        if ticks % 5 == 0 { model.handBackWhatIsInFront() }
+        if ticks % 100 == 0 { model.refreshChatGPT() }
+        if ticks % 5 == 0 {
+            model.handBackWhatIsInFront()
+            model.handBackChatGPT()
+        }
+        if ticks % 20 == 0 { model.refreshChats() }
         if ticks % 10 == 0 {
             model.refreshJobs()
             model.refreshSessions()
@@ -2089,7 +3150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Open after a short pause, so a pointer passing by opens nothing; on a
         // banner a longer one, so a click on it lands before the card comes.
         let wantsOpen =
-            model.approval == nil
+            model.approval == nil && model.chatAsk == nil
             && (CommandLine.arguments.contains("--show-card")
                 || hoverTicks >= (model.showsBanner ? 12 : 4))
         if wantsOpen != model.isExpanded { model.isExpanded = wantsOpen }

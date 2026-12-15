@@ -1,8 +1,9 @@
 #!/bin/sh
-# Removes Notch Pet: its two settings entries, the app, the login start, the
-# relay scripts, the usage feed, and the notch and leftoff commands with the
-# page leftoff wrote. The copies of your Claude settings that switch.py kept
-# (settings.before-*.json) are left in ~/.claude/notch-pet.
+# Removes Notch Pet: its two Claude settings entries, its two ChatGPT (Codex)
+# hook entries, the app, the login start, the relay scripts, the usage feed,
+# and the notch and leftoff commands with the page leftoff wrote. The copies
+# of your settings that the switch scripts kept (settings.before-*.json and
+# codex-hooks.before-*.json) are left in ~/.claude/notch-pet.
 #
 # If you added the notch-auto.zsh line to ~/.zshrc, take it out yourself: this
 # script does not edit your shell's startup files.
@@ -24,6 +25,9 @@ if [ -f "$SUPPORT/switch.py" ] && [ -f "$HOME/.claude/settings.json" ]; then
   python3 "$SUPPORT/switch.py" questions off
   python3 "$SUPPORT/switch.py" approvals off
 fi
+if [ -f "$SUPPORT/chatgpt.py" ]; then
+  python3 "$SUPPORT/chatgpt.py" off
+fi
 
 if [ -z "$NO_START" ]; then
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
@@ -34,7 +38,8 @@ fi
 rm -f "$AGENT"
 rm -rf "$APPS_DIR/$APP" "$FEED"
 rm -f "$SUPPORT/approve-hook.py" "$SUPPORT/ask-hook.py" "$SUPPORT/switch.py" \
-  "$SUPPORT/approve.sock" "$SUPPORT/usage.json" "$SUPPORT/hook.log"
+  "$SUPPORT/chatgpt-approve-hook.py" "$SUPPORT/chatgpt-ask-hook.py" "$SUPPORT/chatgpt.py" \
+  "$SUPPORT/approve.sock" "$SUPPORT/chatgpt.sock" "$SUPPORT/usage.json" "$SUPPORT/hook.log"
 
 # The two commands: only links that point at our own copies are removed.
 unlink_command() {
@@ -56,5 +61,5 @@ if grep -q "notch-auto.zsh" "$HOME/.zshrc" 2>/dev/null; then
   echo "Your ~/.zshrc still has the notch-auto.zsh line: take it out yourself."
 fi
 if [ -d "$SUPPORT" ]; then
-  echo "Kept: the copies of your Claude settings in $SUPPORT"
+  echo "Kept: the copies of your settings in $SUPPORT"
 fi
