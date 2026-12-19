@@ -9,7 +9,7 @@ It is an independent hobby project. It is not made by, affiliated with, or endor
 - **Shows what Claude is doing.** The cat watches while Claude works, shows a clock once a turn passes a minute, and changes when Claude finishes or needs you.
 - **Tells you when to come back.** A banner drops from the notch, with a sound, when a turn finishes or Claude is waiting for you.
 - **Lists your sessions.** Hover the notch for a card of every running Claude Code session. Click one to jump to it.
-- **Tracks your weekly usage.** The card shows a usage bar. A banner warns you at 75% and 90%, and tells you when the limit resets.
+- **Tracks your weekly usage.** The card shows a usage bar. A banner warns you once each at 75, 80, 85, 90, 95 and 98%, and tells you when the limit resets.
 - **Follows ChatGPT too.** If you use the ChatGPT desktop app, its recent chats and its weekly usage sit on the same card, a banner drops when one of its turns finishes, and a click opens the chat. You can also answer its questions and Allow or Deny its requests from the notch (optional, see below).
 - **Forecasts your week.** Under the usage bar, a line says where your current pace ends: "On pace for about 80% by reset", or "On pace to run out Thu 10 PM". If you are heading for the limit early, a banner says so once.
 - **Watches your other commands.** Put `notch` in front of a build, a test run or a download, and a banner drops when it ends, with how long it took and whether it failed.
@@ -65,7 +65,7 @@ With nothing to set up, the card shows:
 - **Chats** you used in the last twelve hours, up to three, with a speech bubble where a Claude session has its dot. One at work shows a clock; a click opens it in ChatGPT.
 - **A "ChatGPT finished" banner**, with a sound, when a turn runs to its end. One you stopped yourself says nothing.
 - **A "ChatGPT needs you" banner** when a chat is waiting on a question in its own window.
-- **A ChatGPT usage row** under the Claude one, with the same 75% and 90% warnings.
+- **A ChatGPT usage row** under the Claude one, with the same warnings.
 
 To answer ChatGPT's questions and Allow or Deny its permission requests from the notch as well:
 

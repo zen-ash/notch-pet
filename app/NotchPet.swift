@@ -1670,7 +1670,23 @@ final class PetModel: ObservableObject {
 
     // MARK: Usage alerts
 
-    /// A banner as a window passes 75% and 90%, and one when it starts over.
+    /// The steps a banner marks as a window fills, once each per window.
+    static let alertSteps = [75, 80, 85, 90, 95, 98]
+
+    /// The highest step a window has reached, or 0 below the first.
+    static func alertStep(for percent: Double) -> Int {
+        alertSteps.last { percent >= Double($0) } ?? 0
+    }
+
+    /// Whether a reset time belongs to another window than the one saved.
+    /// The same window's reset time can be written a second or two apart
+    /// from one reading to the next; a new window's is hours or days later.
+    static func isNewWindow(saved: Double, now stamp: Double) -> Bool {
+        abs(saved - stamp) > 3600
+    }
+
+    /// A banner as a window passes each of 75, 80, 85, 90, 95 and 98%, and
+    /// one when it starts over.
     private func alertOnUsage(_ usage: Usage, now: Date) {
         let windows: [(String, String, Usage.Window?)] =
             [("fiveHour", "5-hour", usage.fiveHour), ("week", "Claude weekly", usage.week)]
@@ -1687,10 +1703,10 @@ final class PetModel: ObservableObject {
             let stamp = resetsAt.timeIntervalSince1970
 
             // A new window: what was said about the last one is done with.
-            if saved.double(forKey: "alertWindow.\(key)") != stamp {
-                saved.set(stamp, forKey: "alertWindow.\(key)")
+            if Self.isNewWindow(saved: saved.double(forKey: "alertWindow.\(key)"), now: stamp) {
                 saved.set(0, forKey: "alertLevel.\(key)")
             }
+            saved.set(stamp, forKey: "alertWindow.\(key)")
 
             let said = saved.integer(forKey: "alertLevel.\(key)")
 
@@ -1702,7 +1718,7 @@ final class PetModel: ObservableObject {
                 continue
             }
 
-            let level = window.percent >= 90 ? 90 : window.percent >= 75 ? 75 : 0
+            let level = Self.alertStep(for: window.percent)
 
             if isFresh && level > said {
                 saved.set(level, forKey: "alertLevel.\(key)")
@@ -3239,6 +3255,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.rename(to: field.stringValue)
         }
     }
+}
+
+// `NotchPet --check-usage-steps` prints which banners a run of readings brings,
+// then exits.
+if CommandLine.arguments.contains("--check-usage-steps") {
+    var said = 0
+    var window = 1_797_895_280.0
+    let readings: [(Double, Double)] = [
+        (70, 0), (74.9, 1), (75, 0), (76, 1), (78, 2), (79, -1), (80, 0), (80, 1), (84, 0),
+        (86, 2), (91, 0), (97, 1), (98, 0), (100, 1), (3, 604_800), (76, 0),
+    ]
+    var told: [String] = []
+    for (percent, shift) in readings {
+        let stamp = window + shift
+        if PetModel.isNewWindow(saved: window, now: stamp) { said = 0; told.append("new week") }
+        window = stamp
+        let level = PetModel.alertStep(for: percent)
+        if level > said { said = level; told.append("\(Int(percent))%") }
+    }
+    print(told.joined(separator: " · "))
+    exit(0)
 }
 
 // `NotchPet --check-chatgpt-reviewer <chat id>` prints who answers that chat's
